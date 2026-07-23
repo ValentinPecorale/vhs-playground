@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Sony VHS Tape — 3D Viewer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  :root {
+    color-scheme: dark;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: radial-gradient(ellipse at center, #1a1a1f 0%, #08080a 100%);
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  #canvas-container {
+    width: 100%;
+    height: 100%;
+  }
+  canvas {
+    display: block;
+  }
+  #overlay {
+    position: fixed;
+    top: 20px;
+    left: 20px;
+    color: #e8e8ea;
+    pointer-events: none;
+    user-select: none;
+  }
+  #overlay h1 {
+    font-size: 1.1rem;
+    font-weight: 600;
+    margin: 0 0 4px 0;
+    letter-spacing: 0.02em;
+  }
+  #overlay p {
+    font-size: 0.8rem;
+    margin: 0;
+    color: #9a9aa2;
+  }
+  #hint {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: #7a7a82;
+    font-size: 0.75rem;
+    pointer-events: none;
+    user-select: none;
+    letter-spacing: 0.02em;
+  }
+  #loading {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #e8e8ea;
+    font-size: 0.9rem;
+    letter-spacing: 0.05em;
+    z-index: 10;
+    transition: opacity 0.4s ease;
+  }
+  #loading.hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
+  #error {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    color: #ff6b6b;
+    font-size: 0.85rem;
+    text-align: center;
+    max-width: 80%;
+    display: none;
+  }
+</style>
+</head>
+<body>
+  <div id="canvas-container"></div>
+  <div id="overlay">
+    <h1>Sony VHS Tape</h1>
+    <p>glTF playground viewer</p>
+  </div>
+  <div id="hint">drag to rotate &middot; scroll to zoom &middot; click the tape to play</div>
+  <div id="loading">LOADING MODEL&hellip;</div>
+  <div id="error"></div>
+
+  <audio id="tape-audio" src="./assets/lost-tape.mp3" preload="auto"></audio>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
+    const container = document.getElementById("canvas-container");
+    const loadingEl = document.getElementById("loading");
+    const errorEl = document.getElementById("error");
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0a0a0c);
+
+    const camera = new THREE.PerspectiveCamera(
+      40,
+      window.innerWidth / window.innerHeight,
+      0.01,
+      100
+    );
+    camera.position.set(0.35, 0.25, 0.35);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.1;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    container.appendChild(renderer.domElement);
+
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(0, 0.02, 0);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.minDistance = 0.1;
+    controls.maxDistance = 3;
+    controls.update();
+
+    // Key + fill lighting
+    const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
+    keyLight.position.set(0.6, 0.8, 0.5);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(2048, 2048);
+    scene.add(keyLight);
+
+    const fillLight = new THREE.DirectionalLight(0x9fb8ff, 0.6);
+    fillLight.position.set(-0.6, 0.3, -0.4);
+    scene.add(fillLight);
+
+    const ambient = new THREE.AmbientLight(0xffffff, 0.15);
+    scene.add(ambient);
+
+    // Ground plane to catch a soft shadow
+    const ground = new THREE.Mesh(
+      new THREE.CircleGeometry(1.2, 64),
+      new THREE.ShadowMaterial({ opacity: 0.35 })
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    let vhsModel = null;
+    let tapeMaterial = null;
+
+    // The cover art already has a playback progress bar printed on it (the
+    // black rounded bar beneath "LOST TAPES / ISTMO 2019"). Rather than
+    // drawing a second UI bar, we paint over that exact spot on the baked
+    // texture in real time as the audio plays. Rect is in the atlas texture's
+    // own pixel space (2048x2048), derived from where that bar sits in the
+    // source label art after the flip + resize + placement used to bake it.
+    const BAR_RECT = { left: 1333, top: 1715, width: 618, height: 18 };
+
+    // The label art also has a small play-icon slot printed on the
+    // "LOST TAPES ... ISTMO 2019" row, right above the bar. We draw a
+    // triangle (paused) or two bars (playing) there, same mapped-through-bake
+    // coordinate space as BAR_RECT above.
+    const ICON_RECT = { left: 1634, top: 1751, width: 16, height: 25 };
+    const ICON_COLOR = "#600000";
+
+    const atlasImage = new Image();
+    const atlasLoaded = new Promise((resolve) => {
+      atlasImage.onload = () => resolve();
+    });
+    atlasImage.src = "./assets/vhs_atlas.jpg";
+
+    const barCanvas = document.createElement("canvas");
+    barCanvas.width = 2048;
+    barCanvas.height = 2048;
+    const barCtx = barCanvas.getContext("2d");
+    let canvasTexture = null;
+
+    function drawIcon(playing) {
+      const cx = ICON_RECT.left + ICON_RECT.width / 2;
+      const cy = ICON_RECT.top + ICON_RECT.height / 2;
+      barCtx.fillStyle = ICON_COLOR;
+
+      if (playing) {
+        // pause icon: two bars
+        const barW = ICON_RECT.width * 0.3;
+        const gap = ICON_RECT.width * 0.18;
+        barCtx.fillRect(cx - gap / 2 - barW, ICON_RECT.top, barW, ICON_RECT.height);
+        barCtx.fillRect(cx + gap / 2, ICON_RECT.top, barW, ICON_RECT.height);
+      } else {
+        // play icon: right-pointing triangle
+        barCtx.beginPath();
+        barCtx.moveTo(ICON_RECT.left, ICON_RECT.top);
+        barCtx.lineTo(ICON_RECT.left, ICON_RECT.top + ICON_RECT.height);
+        barCtx.lineTo(ICON_RECT.left + ICON_RECT.width, cy);
+        barCtx.closePath();
+        barCtx.fill();
+      }
+    }
+
+    function redrawBar(progressFraction) {
+      if (!barCtx || !atlasImage.complete) return;
+      barCtx.drawImage(atlasImage, 0, 0);
+
+      const pct = Math.max(0, Math.min(1, progressFraction || 0));
+      if (pct > 0) {
+        const inset = 3;
+        const fillW = Math.max(0, BAR_RECT.width * pct - inset * 2);
+        const gradient = barCtx.createLinearGradient(
+          BAR_RECT.left,
+          0,
+          BAR_RECT.left + BAR_RECT.width,
+          0
+        );
+        gradient.addColorStop(0, "#ff3b30");
+        gradient.addColorStop(1, "#b3000c");
+        barCtx.fillStyle = gradient;
+        barCtx.fillRect(
+          BAR_RECT.left + inset,
+          BAR_RECT.top + inset,
+          fillW,
+          BAR_RECT.height - inset * 2
+        );
+      }
+
+      drawIcon(audio ? !audio.paused : false);
+
+      if (canvasTexture) canvasTexture.needsUpdate = true;
+    }
+
+    function initTapeTexture() {
+      if (!tapeMaterial || !atlasImage.complete) return;
+      const original = tapeMaterial.map;
+      canvasTexture = new THREE.CanvasTexture(barCanvas);
+      canvasTexture.flipY = original ? original.flipY : false;
+      canvasTexture.colorSpace = THREE.SRGBColorSpace;
+      canvasTexture.wrapS = original ? original.wrapS : THREE.RepeatWrapping;
+      canvasTexture.wrapT = original ? original.wrapT : THREE.RepeatWrapping;
+      canvasTexture.generateMipmaps = false;
+      canvasTexture.minFilter = THREE.LinearFilter;
+      canvasTexture.magFilter = THREE.LinearFilter;
+
+      redrawBar(0);
+
+      tapeMaterial.map = canvasTexture;
+      tapeMaterial.needsUpdate = true;
+    }
+
+    const loader = new GLTFLoader();
+    loader.load(
+      "./assets/sony_vhs_tape.glb",
+      (gltf) => {
+        const model = gltf.scene;
+
+        model.traverse((child) => {
+          if (child.isMesh) {
+            child.castShadow = true;
+            child.receiveShadow = true;
+            if (!tapeMaterial && child.material) {
+              tapeMaterial = child.material;
+            }
+          }
+        });
+
+        // Normalize scale/position so the tape is nicely framed regardless of source units
+        const box = new THREE.Box3().setFromObject(model);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        const maxDim = Math.max(size.x, size.y, size.z);
+        const targetSize = 0.4;
+        const scale = targetSize / maxDim;
+        model.scale.setScalar(scale);
+
+        // Recompute box after scaling to re-center on ground
+        const box2 = new THREE.Box3().setFromObject(model);
+        const center2 = box2.getCenter(new THREE.Vector3());
+        model.position.x -= center2.x;
+        model.position.z -= center2.z;
+        model.position.y -= box2.min.y;
+
+        scene.add(model);
+        vhsModel = model;
+        loadingEl.classList.add("hidden");
+
+        atlasLoaded.then(initTapeTexture);
+      },
+      (progress) => {
+        if (progress.total) {
+          const pct = Math.round((progress.loaded / progress.total) * 100);
+          loadingEl.textContent = `LOADING MODEL… ${pct}%`;
+        }
+      },
+      (err) => {
+        console.error(err);
+        loadingEl.classList.add("hidden");
+        errorEl.style.display = "block";
+        errorEl.textContent =
+          "Failed to load model: " + (err?.message || "unknown error");
+      }
+    );
+
+    window.addEventListener("resize", () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Click-to-play: animates the progress bar already printed on the cover art
+    const audio = document.getElementById("tape-audio");
+
+    function currentProgress() {
+      return audio.duration ? audio.currentTime / audio.duration : 0;
+    }
+
+    audio.addEventListener("timeupdate", () => redrawBar(currentProgress()));
+    audio.addEventListener("play", () => redrawBar(currentProgress()));
+    audio.addEventListener("pause", () => redrawBar(currentProgress()));
+    audio.addEventListener("ended", () => {
+      audio.currentTime = 0;
+      redrawBar(0);
+    });
+
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+
+    function onTapeClick(event) {
+      if (!vhsModel) return;
+      pointer.x = (event.clientX / window.innerWidth) * 2 - 1;
+      pointer.y = -(event.clientY / window.innerHeight) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObject(vhsModel, true);
+      if (hits.length === 0) return;
+
+      if (audio.paused) {
+        audio.play().catch((err) => console.warn("Playback blocked:", err));
+      } else {
+        audio.pause();
+      }
+    }
+
+    renderer.domElement.addEventListener("click", onTapeClick);
+
+    function onPointerMove(event) {
+      if (!vhsModel) return;
+      pointer.x = (event.clientX / window.innerWidth) * 2 - 1;
+      pointer.y = -(event.clientY / window.innerHeight) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObject(vhsModel, true);
+      renderer.domElement.style.cursor = hits.length > 0 ? "pointer" : "default";
+    }
+
+    renderer.domElement.addEventListener("pointermove", onPointerMove);
+
+    renderer.setAnimationLoop(() => {
+      controls.update();
+      renderer.render(scene, camera);
+    });
+  </script>
+</body>
+</html>
