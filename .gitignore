@@ -2,3 +2,6 @@ node_modules/
 server.log
 assets/sony_vhs_tape.original.glb
 .vercel
+
+.vercel
+.env*
